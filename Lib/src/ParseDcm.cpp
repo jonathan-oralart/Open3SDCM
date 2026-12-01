@@ -433,12 +433,18 @@ namespace Open3SDCM
 
     std::vector<Open3SDCM::Triangle> InterpretFacetsBuffer(const std::vector<char>& rawData, size_t expectedFaceCount)
     {
-      // Edge in the circular edge list
+      // Edge in the circular edge list. The list is a doubly linked ring of nodes in one pool with a cursor
+      // (`currentEdge`): every opcode only touches the cursor's edge and its neighbours, so each is O(1). (It was a
+      // std::vector with inserts and erases in the middle, which made a decode O(triangles x edge-list length).)
+      // Same order of edges and the same cursor after every opcode as the vector version, so the same triangles.
       struct Edge
       {
         size_t start;
         size_t end;
+        uint32_t prev;
+        uint32_t next;
       };
+      constexpr uint32_t NONE = 0xFFFFFFFFu;
 
       // Run the full decode with a given payload width for opcodes 5 and 7.
       // Returns the produced triangles so we can retry with a different mode.
@@ -446,8 +452,11 @@ namespace Open3SDCM
         std::vector<Open3SDCM::Triangle> triangles;
         triangles.reserve(expectedFaceCount);
 
-        std::vector<Edge> edgeList;
-        size_t currentEdgeIdx  = 0;
+        // Nodes are never freed during a decode (a RESTART drops the whole ring); the pool only grows.
+        std::vector<Edge> pool;
+        pool.reserve(expectedFaceCount * 2 + 16);
+        uint32_t currentEdge   = NONE;
+        size_t edgeCount       = 0;
         size_t globalVertexPtr = 0;
         size_t offset          = 0;
 
@@ -476,95 +485,110 @@ namespace Open3SDCM
           return use32BitPayload ? readUint32() : readUint16();
         };
 
+        auto newEdge = [&](size_t start, size_t end) -> uint32_t {
+          pool.push_back({start, end, NONE, NONE});
+          return static_cast<uint32_t>(pool.size() - 1);
+        };
+
+        auto link = [&](uint32_t a, uint32_t b) {
+          pool[a].next = b;
+          pool[b].prev = a;
+        };
+
         auto advanceEdgePointer = [&](size_t n = 1) {
-          if (!edgeList.empty())
-            currentEdgeIdx = (currentEdgeIdx + n) % edgeList.size();
+          if (edgeCount == 0)
+            return;
+          for (n %= edgeCount; n > 0; --n)
+            currentEdge = pool[currentEdge].next;
         };
 
         auto createRestartFace = [&](size_t v0, size_t v1, size_t v2) {
           triangles.push_back({v0, v1, v2});
-          edgeList       = {{v0, v1}, {v1, v2}, {v2, v0}};
-          currentEdgeIdx = 0;
+          const uint32_t a = newEdge(v0, v1);
+          const uint32_t b = newEdge(v1, v2);
+          const uint32_t c = newEdge(v2, v0);
+          link(a, b);
+          link(b, c);
+          link(c, a);
+          currentEdge = a;
+          edgeCount   = 3;
         };
 
+        // The current edge becomes two: (start, v) then (v, end); the cursor on the first.
         auto extendCurrentEdge = [&](size_t v) {
-          if (edgeList.empty())
+          if (edgeCount == 0)
             return;
-          Edge curr = edgeList[currentEdgeIdx];
+          const Edge curr = pool[currentEdge];
           triangles.push_back({v, curr.end, curr.start});
-          edgeList.erase(edgeList.begin() + static_cast<std::ptrdiff_t>(currentEdgeIdx));
-          edgeList.insert(edgeList.begin() + static_cast<std::ptrdiff_t>(currentEdgeIdx),
-                          Edge{v, curr.end});
-          edgeList.insert(edgeList.begin() + static_cast<std::ptrdiff_t>(currentEdgeIdx),
-                          Edge{curr.start, v});
+          const uint32_t a = newEdge(curr.start, v);
+          const uint32_t b = newEdge(v, curr.end);
+          link(a, b);
+          if (edgeCount == 1) {
+            link(b, a);
+          } else {
+            link(curr.prev, a);
+            link(b, curr.next);
+          }
+          currentEdge = a;
+          ++edgeCount;
+        };
+
+        // Two neighbouring edges (first, second) become one, (first.start, second.end); the cursor on the edge after it.
+        auto mergeEdges = [&](uint32_t first, uint32_t second) {
+          const uint32_t merged = newEdge(pool[first].start, pool[second].end);
+          if (edgeCount == 2) {
+            link(merged, merged);
+          } else {
+            link(pool[first].prev, merged);
+            link(merged, pool[second].next);
+          }
+          --edgeCount;
+          currentEdge = pool[merged].next;
         };
 
         auto handlePrevious = [&]() {
-          if (edgeList.size() < 2)
+          if (edgeCount < 2)
             return;
-          const size_t n       = edgeList.size();
-          const size_t prevIdx = (currentEdgeIdx + n - 1) % n;
-          const size_t currIdx = currentEdgeIdx;
-
-          Edge prevEdge = edgeList[prevIdx];
-          Edge currEdge = edgeList[currIdx];
+          const Edge& currEdge = pool[currentEdge];
+          const Edge& prevEdge = pool[currEdge.prev];
           triangles.push_back({currEdge.start, prevEdge.start, currEdge.end});
-
-          Edge newEdge             = {prevEdge.start, currEdge.end};
-          const size_t highIdx     = std::max(currIdx, prevIdx);
-          const size_t lowIdx      = std::min(currIdx, prevIdx);
-          edgeList.erase(edgeList.begin() + static_cast<std::ptrdiff_t>(highIdx));
-          edgeList.erase(edgeList.begin() + static_cast<std::ptrdiff_t>(lowIdx));
-          edgeList.insert(edgeList.begin() + static_cast<std::ptrdiff_t>(lowIdx), newEdge);
-          currentEdgeIdx = (lowIdx + 1) % edgeList.size();
+          mergeEdges(currEdge.prev, currentEdge);
         };
 
         auto handleNext = [&]() {
-          if (edgeList.size() < 2)
+          if (edgeCount < 2)
             return;
-          const size_t currIdx = currentEdgeIdx;
-          const size_t nextIdx = (currIdx + 1) % edgeList.size();
-
-          Edge currEdge = edgeList[currIdx];
-          Edge nextEdge = edgeList[nextIdx];
+          const Edge& currEdge = pool[currentEdge];
+          const Edge& nextEdge = pool[currEdge.next];
           triangles.push_back({currEdge.start, nextEdge.end, currEdge.end});
-
-          Edge newEdge             = {currEdge.start, nextEdge.end};
-          const size_t highIdx     = std::max(currIdx, nextIdx);
-          const size_t lowIdx      = std::min(currIdx, nextIdx);
-          edgeList.erase(edgeList.begin() + static_cast<std::ptrdiff_t>(highIdx));
-          edgeList.erase(edgeList.begin() + static_cast<std::ptrdiff_t>(lowIdx));
-          edgeList.insert(edgeList.begin() + static_cast<std::ptrdiff_t>(lowIdx), newEdge);
-          currentEdgeIdx = (lowIdx + 1) % edgeList.size();
+          mergeEdges(currentEdge, currEdge.next);
         };
 
         auto removeCurrentEdge = [&]() {
-          if (edgeList.empty())
+          if (edgeCount == 0)
             return;
-          const size_t n       = edgeList.size();
-          const size_t prevIdx = (currentEdgeIdx + n - 1) % n;
-          const size_t currIdx = currentEdgeIdx;
+          const uint32_t curr = currentEdge;
+          const uint32_t prev = pool[curr].prev;
 
-          Edge prevEdge = edgeList[prevIdx];
-          Edge currEdge = edgeList[currIdx];
-
-          if (prevEdge.start == currEdge.end && n > 2) {
-            const size_t highIdx = std::max(currIdx, prevIdx);
-            const size_t lowIdx  = std::min(currIdx, prevIdx);
-            edgeList.erase(edgeList.begin() + static_cast<std::ptrdiff_t>(highIdx));
-            edgeList.erase(edgeList.begin() + static_cast<std::ptrdiff_t>(lowIdx));
-            if (!edgeList.empty()) {
-              const size_t newPrevIdx = (lowIdx + edgeList.size() - 1) % edgeList.size();
-              const size_t newCurrIdx = lowIdx % edgeList.size();
-              edgeList[newPrevIdx].end = edgeList[newCurrIdx].start;
-              currentEdgeIdx           = newCurrIdx;
-            } else {
-              currentEdgeIdx = 0;
-            }
+          if (pool[prev].start == pool[curr].end && edgeCount > 2) {
+            // Both go; the edge before them now ends where the edge after them starts.
+            const uint32_t before = pool[prev].prev;
+            const uint32_t after  = pool[curr].next;
+            link(before, after);
+            pool[before].end = pool[after].start;
+            edgeCount -= 2;
+            currentEdge = after;
           } else {
-            edgeList[prevIdx].end = currEdge.end;
-            edgeList.erase(edgeList.begin() + static_cast<std::ptrdiff_t>(currIdx));
-            currentEdgeIdx = edgeList.empty() ? 0 : currIdx % edgeList.size();
+            pool[prev].end = pool[curr].end;
+            if (edgeCount == 1) {
+              edgeCount   = 0;
+              currentEdge = NONE;
+            } else {
+              const uint32_t after = pool[curr].next;
+              link(prev, after);
+              --edgeCount;
+              currentEdge = after;
+            }
           }
         };
 
@@ -576,7 +600,7 @@ namespace Open3SDCM
           // (both happen when the wrong payload width misinterprets the byte stream)
           if (expectedFaceCount > 0 &&
               (triangles.size() > expectedFaceCount + expectedFaceCount / 10 ||
-               edgeList.size() > expectedFaceCount / 4 + 1000))
+               edgeCount > expectedFaceCount / 4 + 1000))
             break;
 
           const uint8_t opcode = static_cast<uint8_t>(rawData[offset]) & 0x0F;
