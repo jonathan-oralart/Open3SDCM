@@ -58,6 +58,16 @@ node Wasm/test/smoke-test.mjs TestData/Handle/HandleAngledLarge.dcm TestData/Han
 node Wasm/test/smoke-test.mjs TestData/real-world/scan_012.dcm path/to/Open3SDCMCLI
 ```
 
+Decode timing, optionally against another build of the module (an older commit's
+`builds/.../bin/open3sdcm.js`, or the GitHub Pages demo's `open3sdcm.js` and
+`open3sdcm.wasm` saved side by side). Without files it decodes every scan in
+`test/fixtures.json`; with `--baseline` it also fails if the two builds decode
+any file differently. Timings are printed, never checked:
+
+```bash
+node Wasm/test/bench.mjs --baseline path/to/other/open3sdcm.js
+```
+
 `smoke-test.mjs` fails when it has nothing to compare against (pass
 `--allow-skip` to only run the WASM side). Set `OPEN3SDCM_WASM_JS` to test a
 module other than `builds/wasm-release/bin/open3sdcm.js`.
